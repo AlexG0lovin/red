@@ -1,7 +1,7 @@
 red/
 ├── project.godot
 ├── main.tscn
-├── main.gd                
+├── main.gd.             
 └── .github/
     └── workflows/
         └── build.yml
