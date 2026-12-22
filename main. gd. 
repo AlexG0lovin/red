@@ -1,0 +1,1387 @@
+extends Node2D
+
+# ============ КОНСТАНТЫ ============
+const SCREEN_W := 1280.0
+const SCREEN_H := 720.0
+const LEVEL_W := 3600.0
+const GRAVITY := 0.7
+const MAX_FALL := 18.0
+const JUMP_VEL := -15.0
+const PLAYER_SPEED := 5.5
+const CROUCH_HEIGHT := 30.0
+const SHIELD_MAX_HP := 100.0
+const SHIELD_BLOCK_NEEDLE := 15.0
+const SHIELD_BLOCK_CONTACT := 25.0
+const SHIELD_REGEN_RATE := 12.0
+const SHIELD_REGEN_DELAY := 1.5
+const HOOD_MAX_POWER := 4
+const ATK_DURATION := 0.30
+const ATK_COOLDOWN := 0.40
+const ATK_RANGE := 60.0
+const MUSHROOM_EAT_TIME := 1.5
+const MUSHROOM_HEAL_FRAC := 0.5
+const CURL_BOUNCE_MAX := 1
+const MAX_NEEDLES := 16
+const SR := 44100
+const SAVE_PATH := "user://save.cfg"
+
+const MUSIC := [
+	[392.0, 0.20, 0.14, 1], [440.0, 0.20, 0.14, 1], [523.25, 0.20, 0.14, 1], [440.0, 0.20, 0.14, 1],
+	[392.0, 0.20, 0.14, 1], [329.63, 0.20, 0.14, 1], [293.66, 0.20, 0.14, 1], [261.63, 0.40, 0.14, 1],
+	[329.63, 0.20, 0.14, 1], [392.0, 0.20, 0.14, 1], [440.0, 0.20, 0.14, 1], [392.0, 0.20, 0.14, 1],
+	[349.23, 0.20, 0.14, 1], [329.63, 0.20, 0.14, 1], [293.66, 0.20, 0.14, 1], [261.63, 0.40, 0.14, 1],
+]
+const MUSIC_END := [
+	[523.25, 0.12, 0.16, 1], [659.25, 0.12, 0.16, 1], [783.99, 0.12, 0.16, 1], [1046.5, 0.22, 0.18, 1],
+	[783.99, 0.12, 0.16, 1], [659.25, 0.12, 0.16, 1], [523.25, 0.20, 0.16, 1], [659.25, 0.12, 0.16, 1],
+	[783.99, 0.12, 0.16, 1], [880.0, 0.12, 0.16, 1], [1046.5, 0.22, 0.18, 1], [880.0, 0.12, 0.16, 1],
+	[1046.5, 0.12, 0.16, 1], [1174.66, 0.25, 0.20, 1], [1046.5, 0.20, 0.16, 1], [783.99, 0.30, 0.16, 1],
+]
+const CREDITS := [
+	"",
+	"РАЗРАБОТЧИК",
+	"ГОЛОВИН АЛЕКСАНДР НИКОЛАЕВИЧ",
+	"",
+	"ПОМОЩНИК",
+	"ИИ",
+	"",
+	"СПАСИБО ЗА ИГРУ!",
+	"",
+]
+
+# ============ СОСТОЯНИЕ ============
+var game_state := "TITLE"
+var current_level := 0
+var cam_x := 0.0
+var screen_shake := 0.0
+var credits_y := 300.0
+var time_acc := 0.0
+
+var p := {}
+var hood := {}
+var platforms: Array = []
+var enemies: Array = []
+var coins: Array = []
+var pies: Array = []
+var needles: Array = []
+var spawn_queue: Array = []
+var goal := {"x": 3350.0, "y": 510.0}
+
+var font: Font
+var music_player: AudioStreamPlayer
+var music_stream := {}
+var sfx_cache := {}
+var sfx_players: Array = []
+var sfx_index := 0
+var current_music_key := ""
+
+var btns: Array = []
+var touch_down := {}
+var touch_just := {}
+
+var _save_data := {"ending_seen": false, "coins_record": 0}
+
+# ============ _READY ============
+func _ready():
+	font = ThemeDB.fallback_font
+	_load_save()
+	_build_audio()
+	_build_btns()
+	_init_level(0)
+	game_state = "TITLE"
+
+# ============ СОХРАНЕНИЕ ============
+func _load_save():
+	var cfg := ConfigFile.new()
+	if cfg.load(SAVE_PATH) == OK:
+		_save_data.ending_seen = cfg.get_value("game", "ending_seen", false)
+		_save_data.coins_record = cfg.get_value("game", "coins_record", 0)
+
+func _save_game():
+	var cfg := ConfigFile.new()
+	cfg.set_value("game", "ending_seen", _save_data.ending_seen)
+	cfg.set_value("game", "coins_record", _save_data.coins_record)
+	cfg.save(SAVE_PATH)
+
+# ============ АУДИО ============
+func _build_audio():
+	music_player = AudioStreamPlayer.new()
+	music_player.volume_db = -12.0
+	add_child(music_player)
+	for i in 8:
+		var sp := AudioStreamPlayer.new()
+		add_child(sp)
+		sfx_players.append(sp)
+	music_stream["main"] = _make_music(MUSIC)
+	music_stream["end"] = _make_music(MUSIC_END)
+	sfx_cache["jump"] = _make_sfx([[520.0, 0.10, 0.35, 0]])
+	sfx_cache["coin"] = _make_sfx([[880.0, 0.10, 0.30, 2], [1320.0, 0.10, 0.25, 2]])
+	sfx_cache["swing"] = _make_sfx([[380.0, 0.08, 0.30, 0]])
+	sfx_cache["hit"] = _make_sfx([[700.0, 0.10, 0.45, 0]])
+	sfx_cache["die"] = _make_sfx([[200.0, 0.20, 0.40, 1]])
+	sfx_cache["hurt"] = _make_sfx([[160.0, 0.30, 0.50, 0]])
+	sfx_cache["heal"] = _make_sfx([[440.0, 0.10, 0.35, 2], [660.0, 0.10, 0.35, 2], [880.0, 0.15, 0.35, 2]])
+	sfx_cache["howl"] = _make_sfx([[110.0, 0.60, 0.45, 1], [165.0, 0.50, 0.35, 1]])
+	sfx_cache["block"] = _make_sfx([[300.0, 0.05, 0.42, 0], [450.0, 0.05, 0.30, 0]])
+	sfx_cache["curl"] = _make_sfx([[220.0, 0.15, 0.35, 3], [140.0, 0.20, 0.25, 3]])
+	sfx_cache["needle"] = _make_sfx([[950.0, 0.07, 0.38, 0]])
+	sfx_cache["throw"] = _make_sfx([[520.0, 0.10, 0.35, 2], [760.0, 0.08, 0.28, 2]])
+	sfx_cache["break"] = _make_sfx([[120.0, 0.30, 0.50, 0], [80.0, 0.30, 0.40, 1]])
+	sfx_cache["win"] = _make_sfx([[660.0, 0.15, 0.40, 2], [880.0, 0.15, 0.40, 2], [1320.0, 0.40, 0.40, 2]])
+	sfx_cache["lose"] = _make_sfx([[180.0, 0.30, 0.50, 1], [120.0, 0.60, 0.50, 1]])
+
+func _play_sfx(key: String):
+	if not sfx_cache.has(key):
+		return
+	for sp in sfx_players:
+		if not sp.playing:
+			sp.stream = sfx_cache[key]
+			sp.play()
+			return
+	sfx_players[sfx_index].stream = sfx_cache[key]
+	sfx_players[sfx_index].play()
+	sfx_index = (sfx_index + 1) % sfx_players.size()
+
+func _play_music(key: String):
+	if current_music_key == key:
+		return
+	current_music_key = key
+	music_player.stop()
+	music_player.stream = music_stream[key]
+	music_player.play()
+
+func _sample_wave(t: float, f: float, wave: int) -> float:
+	match wave:
+		0:
+			return 1.0 if fmod(t * f, 1.0) < 0.5 else -1.0
+		1:
+			return 2.0 * abs(2.0 * fmod(t * f, 1.0) - 1.0) - 1.0
+		2:
+			return sin(t * f * TAU)
+		3:
+			return randf_range(-1.0, 1.0)
+		4:
+			var ff := 50.0 + 100.0 * exp(-t * 25.0)
+			return sin(t * ff * TAU)
+	return 0.0
+
+func _mix_tone(buf: PackedFloat32Array, start: int, f: float, dur: float, vol: float, wave: int):
+	var ns := int(SR * dur)
+	for i in ns:
+		var idx := start + i
+		if idx >= buf.size():
+			break
+		var t := float(i) / SR
+		var s := _sample_wave(t, f, wave)
+		var env := 1.0 - (t / dur)
+		buf[idx] += s * env * vol
+
+func _make_sfx(notes: Array) -> AudioStreamWAV:
+	var total := 0.0
+	for n in notes:
+		total += n[1]
+	var n_samples := int(SR * total)
+	var buf := PackedFloat32Array()
+	buf.resize(n_samples)
+	var pos := 0
+	for note in notes:
+		var f: float = note[0]
+		var dur: float = note[1]
+		var vol: float = note[2]
+		var wave: int = note[3]
+		var ns := int(SR * dur)
+		for i in ns:
+			if pos + i >= n_samples:
+				break
+			var t := float(i) / SR
+			var s := _sample_wave(t, f, wave)
+			var env := 1.0 - (t / dur)
+			buf[pos + i] += s * env * vol
+		pos += ns
+	return _buf_to_wav(buf, false)
+
+func _make_music(notes: Array) -> AudioStreamWAV:
+	var total := 0.0
+	for n in notes:
+		total += n[1]
+	var n_samples := int(SR * total)
+	var buf := PackedFloat32Array()
+	buf.resize(n_samples)
+	var pos := 0
+	for note in notes:
+		var f: float = note[0]
+		var dur: float = note[1]
+		var vol: float = note[2]
+		var wave: int = note[3]
+		var ns := int(SR * dur)
+		for i in ns:
+			if pos + i >= n_samples:
+				break
+			var t := float(i) / SR
+			var s := _sample_wave(t, f, wave)
+			var env := 1.0 - (t / dur)
+			buf[pos + i] += s * env * vol
+		pos += ns
+	var step := 0.25
+	var kick := [1, 0, 0, 0, 1, 0, 0, 1]
+	var snare := [0, 0, 1, 0, 0, 0, 1, 0]
+	var hat := [1, 0, 1, 0, 1, 0, 1, 0]
+	var steps := int(total / step)
+	for s in steps:
+		var idx := s % 8
+		var start := int(s * step * SR)
+		if kick[idx]:
+			_mix_tone(buf, start, 60.0, 0.15, 0.18, 4)
+		if snare[idx]:
+			_mix_tone(buf, start, 200.0, 0.10, 0.14, 3)
+		if hat[idx]:
+			_mix_tone(buf, start, 6000.0, 0.03, 0.07, 3)
+	return _buf_to_wav(buf, true)
+
+func _buf_to_wav(buf: PackedFloat32Array, loop: bool) -> AudioStreamWAV:
+	var data := PackedByteArray()
+	data.resize(buf.size() * 2)
+	for i in buf.size():
+		var s: float = clamp(buf[i], -1.0, 1.0)
+		var smp := int(s * 32767.0)
+		data.encode_s16(i * 2, smp)
+	var wav := AudioStreamWAV.new()
+	wav.data = data
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = SR
+	wav.stereo = false
+	if loop:
+		wav.loop_mode = AudioStreamWAV.LOOP_FORWARD
+		wav.loop_begin = 0
+		wav.loop_end = buf.size() - 1
+	return wav
+
+# ============ ТАЧ-КНОПКИ ============
+func _build_btns():
+	var bs := 110.0
+	var m := 20.0
+	btns = [
+		{"id": "left", "x": m, "y": SCREEN_H - bs - m, "w": bs, "h": bs},
+		{"id": "right", "x": m + bs + 10, "y": SCREEN_H - bs - m, "w": bs, "h": bs},
+		{"id": "jump", "x": SCREEN_W - bs - m, "y": SCREEN_H - bs - m, "w": bs, "h": bs},
+		{"id": "attack", "x": SCREEN_W - bs * 2 - 30, "y": SCREEN_H - bs - m, "w": bs, "h": bs},
+		{"id": "hood", "x": SCREEN_W - bs * 3 - 40, "y": SCREEN_H - bs - m, "w": bs, "h": bs},
+		{"id": "shield", "x": SCREEN_W - bs - m, "y": SCREEN_H - bs * 2 - 40, "w": bs, "h": bs},
+		{"id": "crouch", "x": SCREEN_W - bs * 2 - 30, "y": SCREEN_H - bs * 2 - 40, "w": bs, "h": bs},
+	]
+
+func _point_in_btn(pos: Vector2, b: Dictionary) -> bool:
+	return pos.x >= b.x and pos.x <= b.x + b.w and pos.y >= b.y and pos.y <= b.y + b.h
+
+func _input(event):
+	var pos: Vector2 = Vector2.ZERO
+	var pressed := false
+	var ok := false
+	if event is InputEventScreenTouch:
+		pos = event.position
+		pressed = event.pressed
+		ok = true
+	elif event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		pos = event.position
+		pressed = event.pressed
+		ok = true
+	if not ok:
+		return
+	if pressed:
+		if game_state != "PLAY":
+			_handle_start()
+			get_viewport().set_input_as_handled()
+			return
+		for b in btns:
+			if _point_in_btn(pos, b):
+				if not touch_down.get(b.id, false):
+					touch_just[b.id] = true
+				touch_down[b.id] = true
+				return
+	else:
+		for b in btns:
+			if touch_down.get(b.id, false):
+				touch_down[b.id] = false
+
+func _handle_start():
+	if game_state == "TITLE":
+		_init_level(0)
+		game_state = "PLAY"
+		_play_music("main")
+	elif game_state == "WIN":
+		if p.coins > _save_data.coins_record:
+			_save_data.coins_record = p.coins
+		_save_game()
+		_init_level(1)
+		game_state = "PLAY"
+		_play_music("main")
+	elif game_state == "LOSE":
+		_init_level(current_level)
+		game_state = "PLAY"
+		_play_music("main")
+	elif game_state == "ENDING":
+		_save_data.ending_seen = true
+		_save_game()
+		_init_level(0)
+		game_state = "TITLE"
+		_play_music("main")
+
+# ============ УРОВНИ ============
+func _add_plat(x: float, y: float, w: float, h: float):
+	platforms.append({"x": x, "y": y, "w": w, "h": h})
+
+func _add_coin(x: float, y: float):
+	coins.append({"x": x, "y": y, "collected": false, "anim": 0.0})
+
+func _add_pie(x: float, y: float):
+	pies.append({"x": x, "y": y, "collected": false, "anim": 0.0})
+
+func _add_enemy(x: float, y: float, t: String):
+	var e := {
+		"x": x, "y": y, "base_y": y, "alive": true, "direction": -1.0,
+		"type": t, "vx": 0.0, "vy": 0.0, "hp": 1, "max_hp": 1,
+		"timer": 0.0, "hurt_flash": 0.0, "summon_mask": 0,
+		"curled": false, "curl_timer": 0.0, "curl_duration": 0.0,
+		"needle_timer": 0.0, "bounce_count": 0,
+		"has_mushroom": false, "mushroom_anim": 0.0, "eat_pending_heal": false,
+	}
+	match t:
+		"fox":
+			e.w = 50; e.h = 40; e.hp = 1; e.max_hp = 1
+		"beaver":
+			e.w = 55; e.h = 45; e.hp = 2; e.max_hp = 2
+		"crow":
+			e.w = 45; e.h = 35; e.hp = 1; e.max_hp = 1; e.vx = 3.0
+		"wolf":
+			e.w = 90; e.h = 100; e.hp = 5; e.max_hp = 5; e.vx = 2.2
+		"hedgehog":
+			e.w = 70; e.h = 60; e.hp = 4; e.max_hp = 4; e.vx = 1.8
+		"baby_hedge":
+			e.w = 30; e.h = 25; e.hp = 1; e.max_hp = 1; e.vx = 4.5
+	enemies.append(e)
+
+func _init_level(lvl: int):
+	current_level = lvl
+	platforms.clear()
+	enemies.clear()
+	coins.clear()
+	pies.clear()
+	needles.clear()
+	spawn_queue.clear()
+	if lvl == 0:
+		_add_plat(-500, 620, 1400, 200)
+		_add_plat(1000, 620, 700, 200)
+		_add_plat(1800, 620, 600, 200)
+		_add_plat(2500, 620, 1500, 200)
+		_add_plat(400, 480, 160, 30); _add_plat(600, 380, 160, 30)
+		_add_plat(1100, 450, 180, 30); _add_plat(1400, 350, 160, 30)
+		_add_plat(1600, 500, 160, 30); _add_plat(1950, 380, 200, 30)
+		_add_plat(2200, 300, 160, 30); _add_plat(2400, 450, 160, 30)
+		_add_plat(2750, 350, 200, 30); _add_plat(2950, 500, 200, 30)
+		for i in 12:
+			_add_coin(350 + i * 200, 540)
+		_add_coin(500, 420); _add_coin(700, 320); _add_coin(1200, 390)
+		_add_enemy(600, 580, "fox"); _add_enemy(1100, 580, "fox")
+		_add_enemy(1250, 575, "beaver"); _add_enemy(2000, 580, "fox")
+		_add_enemy(2150, 575, "beaver"); _add_enemy(2800, 580, "fox")
+		_add_enemy(750, 280, "crow"); _add_enemy(1500, 220, "crow")
+		_add_enemy(2100, 180, "crow"); _add_enemy(2600, 280, "crow")
+		_add_enemy(2900, 220, "crow")
+		_add_enemy(3050, 520, "wolf")
+		goal = {"x": 3350.0, "y": 510.0}
+	else:
+		_add_plat(-500, 620, 1300, 200)
+		_add_plat(900, 620, 700, 200)
+		_add_plat(1700, 620, 500, 200)
+		_add_plat(2300, 620, 1300, 200)
+		_add_plat(300, 480, 140, 25); _add_plat(500, 380, 140, 25)
+		_add_plat(800, 450, 140, 25); _add_plat(1100, 400, 160, 25)
+		_add_plat(1400, 350, 140, 25); _add_plat(1600, 480, 160, 25)
+		_add_plat(1900, 400, 140, 25); _add_plat(2100, 350, 140, 25)
+		_add_plat(2400, 450, 160, 25); _add_plat(2700, 380, 160, 25)
+		_add_plat(2950, 470, 200, 25)
+		_add_pie(570, 355); _add_pie(1180, 375); _add_pie(1970, 375)
+		_add_pie(2480, 425); _add_pie(2780, 355)
+		_add_enemy(500, 580, "fox"); _add_enemy(1000, 575, "beaver")
+		_add_enemy(1400, 580, "fox"); _add_enemy(1600, 280, "crow")
+		_add_enemy(2000, 580, "fox"); _add_enemy(2200, 220, "crow")
+		_add_enemy(2400, 575, "beaver"); _add_enemy(2700, 580, "fox")
+		_add_enemy(2900, 250, "crow")
+		_add_enemy(3050, 560, "hedgehog")
+		goal = {"x": 3400.0, "y": 510.0}
+	p = {
+		"x": 100.0, "y": 500.0, "w": 40.0, "h": 60.0,
+		"vx": 0.0, "vy": 0.0, "on_ground": false,
+		"health": 3, "coins": 0, "pies": 0,
+		"facing_left": false, "invuln": 0.0,
+		"attack_timer": 0.0, "attack_cooldown": 0.0,
+		"shielding": false, "shield_hp": SHIELD_MAX_HP,
+		"shield_regen_timer": 0.0, "crouching": false,
+	}
+	hood = {
+		"active": false, "returning": false, "x": 0.0, "y": 0.0,
+		"vx": 0.0, "vy": 0.0, "timer": 0.0, "max_out_time": 0.55,
+		"hit_cooldown": 0.0, "dir": 1.0, "power": 0, "max_power": HOOD_MAX_POWER,
+	}
+	cam_x = 0.0
+	screen_shake = 0.0
+	credits_y = 300.0
+
+func _aabb(ax: float, ay: float, aw: float, ah: float, bx: float, by: float, bw: float, bh: float) -> bool:
+	return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+# ============ ПРОЦЕСС ============
+func _process(delta: float):
+	time_acc += delta
+	if game_state == "PLAY":
+		_update_game(delta)
+	touch_just.clear()
+	queue_redraw()
+
+func _update_game(dt: float):
+	if p.invuln > 0:
+		p.invuln -= dt
+	if p.attack_timer > 0:
+		p.attack_timer -= dt
+	if p.attack_cooldown > 0:
+		p.attack_cooldown -= dt
+	var input_x := 0
+	if touch_down.get("right", false):
+		input_x += 1
+	if touch_down.get("left", false):
+		input_x -= 1
+	var jump_now: bool = touch_just.get("jump", false)
+	var jump_held: bool = touch_down.get("jump", false)
+	var attack_now: bool = touch_just.get("attack", false)
+	var hood_now: bool = touch_just.get("hood", false)
+	var shield_held: bool = touch_down.get("shield", false)
+	var crouch_held: bool = touch_down.get("crouch", false)
+	var want_crouch: bool = crouch_held and p.on_ground and not p.shielding
+	if want_crouch and not p.crouching:
+		p.y += (p.h - CROUCH_HEIGHT)
+		p.h = CROUCH_HEIGHT
+		p.crouching = true
+	elif not want_crouch and p.crouching:
+		var new_y: float = p.y - (60.0 - CROUCH_HEIGHT)
+		var blocked := false
+		for pl in platforms:
+			if _aabb(p.x, new_y, p.w, 60.0, pl.x, pl.y, pl.w, pl.h):
+				blocked = true
+				break
+		if not blocked:
+			p.y = new_y
+			p.h = 60.0
+			p.crouching = false
+	if p.shield_regen_timer > 0:
+		p.shield_regen_timer -= dt
+	elif p.shield_hp < SHIELD_MAX_HP:
+		p.shield_hp = min(p.shield_hp + SHIELD_REGEN_RATE * dt, SHIELD_MAX_HP)
+	p.shielding = shield_held and p.on_ground and p.shield_hp > 1.0
+	if p.shielding:
+		p.attack_timer = 0.0
+	if attack_now and not p.shielding and not p.crouching:
+		_do_umbrella_attack()
+	if hood_now and not p.shielding and not p.crouching:
+		_throw_hood()
+	var move_mult: float = 0.4 if p.crouching else 1.0
+	var target_vx: float = 0.0 if p.shielding else input_x * PLAYER_SPEED * move_mult
+	p.vx += (target_vx - p.vx) * 0.35
+	if input_x < 0:
+		p.facing_left = true
+	if input_x > 0:
+		p.facing_left = false
+	if jump_now and p.on_ground and not p.crouching:
+		p.vy = JUMP_VEL
+		_play_sfx("jump")
+	elif not jump_held and p.vy < -6.0:
+		p.vy = -6.0
+	p.vy += GRAVITY
+	if p.vy > MAX_FALL:
+		p.vy = MAX_FALL
+	p.x += p.vx
+	for pl in platforms:
+		if _aabb(p.x, p.y, p.w, p.h, pl.x, pl.y, pl.w, pl.h):
+			if p.vx > 0:
+				p.x = pl.x - p.w
+			elif p.vx < 0:
+				p.x = pl.x + pl.w
+			p.vx = 0.0
+	p.y += p.vy
+	p.on_ground = false
+	for pl in platforms:
+		if _aabb(p.x, p.y, p.w, p.h, pl.x, pl.y, pl.w, pl.h):
+			if p.vy > 0:
+				p.y = pl.y - p.h
+				p.on_ground = true
+			elif p.vy < 0:
+				p.y = pl.y + pl.h
+			p.vy = 0.0
+	if p.x < 0:
+		p.x = 0
+	if p.x > LEVEL_W - p.w:
+		p.x = LEVEL_W - p.w
+	if p.y > 800:
+		p.health -= 1
+		p.invuln = 1.5
+		p.x = 100
+		p.y = 500
+		p.vx = 0.0
+		p.vy = 0.0
+		screen_shake = 12
+		_play_sfx("hurt")
+		if p.health <= 0:
+			game_state = "LOSE"
+			_play_sfx("lose")
+			music_player.stop()
+			current_music_key = ""
+			return
+	var target_cam: float = p.x - SCREEN_W * 0.35
+	target_cam = clamp(target_cam, 0.0, LEVEL_W - SCREEN_W)
+	cam_x += (target_cam - cam_x) * 0.15
+	for e in enemies:
+		_update_enemy(e, dt)
+		_check_enemy_collision(e)
+	for req in spawn_queue:
+		_add_enemy(req.x, req.y, req.type)
+	spawn_queue.clear()
+	_update_hood(dt)
+	_update_needles(dt)
+	for c in coins:
+		if c.collected:
+			c.anim += dt * 3
+			continue
+		if _aabb(p.x, p.y, p.w, p.h, c.x - 15, c.y - 15, 30, 30):
+			c.collected = true
+			p.coins += 1
+			_play_sfx("coin")
+	for pie in pies:
+		if pie.collected:
+			pie.anim += dt * 3
+			continue
+		if _aabb(p.x, p.y, p.w, p.h, pie.x - 18, pie.y - 18, 36, 36):
+			pie.collected = true
+			p.pies += 1
+			if p.health < 3:
+				p.health += 1
+				_play_sfx("heal")
+			else:
+				_play_sfx("coin")
+	if _aabb(p.x, p.y, p.w, p.h, goal.x, goal.y, 40, 90):
+		_play_sfx("win")
+		if current_level == 0:
+			game_state = "WIN"
+			music_player.stop()
+			current_music_key = ""
+		else:
+			game_state = "ENDING"
+			_play_music("end")
+	if screen_shake > 0:
+		screen_shake -= dt * 40
+
+# ============ ЗОНТИК ============
+func _do_umbrella_attack():
+	if p.attack_cooldown > 0:
+		return
+	p.attack_timer = ATK_DURATION
+	p.attack_cooldown = ATK_COOLDOWN
+	_play_sfx("swing")
+	var ax: float = (p.x - ATK_RANGE) if p.facing_left else (p.x + p.w)
+	var ay: float = p.y - 15
+	var aw: float = ATK_RANGE
+	var ah: float = p.h + 25
+	var hit_any := false
+	for e in enemies:
+		if not e.alive:
+			continue
+		if e.curled:
+			continue
+		if _aabb(ax, ay, aw, ah, e.x, e.y, e.w, e.h):
+			e.hp -= 1
+			e.hurt_flash = 0.15
+			hit_any = true
+			screen_shake = 6
+			_handle_boss_summon(e)
+			if e.hp <= 0:
+				e.alive = false
+				_play_sfx("die")
+				if e.type == "wolf":
+					screen_shake = 20
+	if hit_any:
+		_play_sfx("hit")
+
+# ============ БУМЕРАНГ ============
+func _throw_hood():
+	if hood.active:
+		return
+	hood.x = p.x + p.w / 2.0
+	hood.y = p.y + p.h / 2.0
+	hood.dir = -1.0 if p.facing_left else 1.0
+	hood.vx = hood.dir * 12.0
+	hood.vy = 0.0
+	hood.active = true
+	hood.returning = false
+	hood.timer = 0.0
+	hood.hit_cooldown = 0.0
+	hood.power = 0
+	_play_sfx("throw")
+
+func _update_hood(dt: float):
+	if not hood.active:
+		return
+	hood.timer += dt
+	if hood.hit_cooldown > 0:
+		hood.hit_cooldown -= dt
+	if not hood.returning:
+		hood.x += hood.vx
+		hood.y += hood.vy
+		if hood.timer >= hood.max_out_time:
+			hood.returning = true
+	else:
+		var px: float = p.x + p.w / 2.0
+		var py: float = p.y + p.h / 2.0
+		var dx: float = px - hood.x
+		var dy: float = py - hood.y
+		var dist: float = sqrt(dx * dx + dy * dy)
+		if dist < 28.0:
+			hood.active = false
+			hood.returning = false
+			return
+		hood.vx = (dx / dist) * 14.0
+		hood.vy = (dy / dist) * 14.0
+		hood.x += hood.vx
+		hood.y += hood.vy
+	for n in needles:
+		if not n.active:
+			continue
+		if _aabb(hood.x - 20, hood.y - 20, 40, 40, n.x - 6, n.y - 6, 12, 12):
+			n.active = false
+			if hood.power < hood.max_power:
+				hood.power += 1
+				_play_sfx("coin")
+				screen_shake = 3
+	if hood.hit_cooldown <= 0:
+		for e in enemies:
+			if not e.alive:
+				continue
+			if _aabb(hood.x - 16, hood.y - 16, 32, 32, e.x, e.y, e.w, e.h):
+				var dmg: int = 1 + hood.power
+				e.hp -= dmg
+				e.hurt_flash = 0.15
+				_handle_boss_summon(e)
+				if e.hp <= 0:
+					e.alive = false
+					_play_sfx("die")
+				else:
+					_play_sfx("hit")
+				hood.hit_cooldown = 0.3
+				screen_shake = 6 + hood.power * 2
+
+# ============ ИГОЛКИ ============
+func _spawn_needle(e: Dictionary):
+	for i in MAX_NEEDLES:
+		if i >= needles.size():
+			needles.append({"x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0, "active": false})
+		if not needles[i].active:
+			needles[i].x = e.x + e.w / 2.0
+			needles[i].y = e.y + e.h / 2.0
+			var dx: float = (p.x + p.w / 2.0) - needles[i].x
+			var dy: float = (p.y + p.h / 2.0) - needles[i].y
+			var dist: float = sqrt(dx * dx + dy * dy)
+			if dist < 1.0:
+				dist = 1.0
+			needles[i].vx = (dx / dist) * 9.0
+			needles[i].vy = (dy / dist) * 9.0
+			needles[i].active = true
+			_play_sfx("needle")
+			return
+
+func _update_needles(dt: float):
+	for n in needles:
+		if not n.active:
+			continue
+		n.x += n.vx
+		n.y += n.vy
+		if n.x < -50 or n.x > LEVEL_W + 50 or n.y > 900 or n.y < -100:
+			n.active = false
+			continue
+		if not _aabb(n.x - 4, n.y - 4, 8, 8, p.x, p.y, p.w, p.h):
+			continue
+		if p.crouching:
+			if n.y < p.y + 4:
+				continue
+		if p.shielding:
+			var facing: int = -1 if p.facing_left else 1
+			var needle_dir: int = -1 if n.vx < 0 else 1
+			if facing == -needle_dir:
+				n.active = false
+				_play_sfx("block")
+				screen_shake = 3
+				p.shield_hp -= SHIELD_BLOCK_NEEDLE
+				p.shield_regen_timer = SHIELD_REGEN_DELAY
+				if p.shield_hp <= 0:
+					p.shield_hp = 0.0
+					p.shielding = false
+					_play_sfx("break")
+					screen_shake = 6
+				continue
+		if p.invuln <= 0:
+			p.health -= 1
+			p.invuln = 1.5
+			_play_sfx("hurt")
+			screen_shake = 8
+			if p.health <= 0:
+				game_state = "LOSE"
+				_play_sfx("lose")
+				music_player.stop()
+				current_music_key = ""
+				return
+		n.active = false
+
+# ============ ИИ ВРАГОВ ============
+func _update_enemy(e: Dictionary, dt: float):
+	if not e.alive:
+		return
+	if e.hurt_flash > 0:
+		e.hurt_flash -= dt
+	e.timer += dt
+	match e.type:
+		"fox", "beaver":
+			var spd: float = 2.5 if e.type == "fox" else 1.6
+			e.vx = e.direction * spd
+			e.x += e.vx
+			e.vy += GRAVITY
+			if e.vy > MAX_FALL:
+				e.vy = MAX_FALL
+			e.y += e.vy
+			var on_ground := false
+			for pl in platforms:
+				if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+					if e.vy > 0:
+						e.y = pl.y - e.h
+						e.vy = 0.0
+						on_ground = true
+			if on_ground:
+				var cx: float = (e.x - 6) if e.direction < 0 else (e.x + e.w + 6)
+				var cy: float = e.y + e.h + 8
+				var ground_ahead := false
+				for pl in platforms:
+					if cx > pl.x and cx < pl.x + pl.w and cy > pl.y and cy < pl.y + pl.h:
+						ground_ahead = true
+						break
+				if not ground_ahead:
+					e.direction *= -1.0
+		"crow":
+			e.x += e.direction * e.vx
+			e.y = e.base_y + sin(e.timer * 3.0) * 40.0
+			if e.x < 50:
+				e.direction = 1.0
+			if e.x > LEVEL_W - 100:
+				e.direction = -1.0
+		"wolf":
+			var sm: float = 1.0
+			if e.summon_mask & 1:
+				sm = 1.3
+			if e.summon_mask & 2:
+				sm = 1.5
+			e.vx = 2.2 * sm
+			var dx: float = p.x - e.x
+			if abs(dx) > 10:
+				e.direction = 1.0 if dx > 0 else -1.0
+			e.x += e.direction * e.vx
+			e.vy += GRAVITY
+			if e.vy > MAX_FALL:
+				e.vy = MAX_FALL
+			e.y += e.vy
+			for pl in platforms:
+				if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+					if e.vy > 0:
+						e.y = pl.y - e.h
+						e.vy = 0.0
+			if e.timer > 2.0 and abs(dx) < 260:
+				e.vy = -13.0
+				e.timer = 0.0
+		"hedgehog":
+			_update_hedgehog(e, dt)
+		"baby_hedge":
+			e.x += e.direction * e.vx
+			e.vy += GRAVITY
+			if e.vy > MAX_FALL:
+				e.vy = MAX_FALL
+			e.y += e.vy
+			for pl in platforms:
+				if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+					if e.vy > 0:
+						e.y = pl.y - e.h
+						e.vy = 0.0
+			if e.x < 100:
+				e.direction = 1.0
+			if e.x > LEVEL_W - 150:
+				e.direction = -1.0
+
+func _update_hedgehog(e: Dictionary, dt: float):
+	if e.mushroom_anim > 0:
+		e.mushroom_anim -= dt
+		e.vy += GRAVITY
+		if e.vy > MAX_FALL:
+			e.vy = MAX_FALL
+		e.y += e.vy
+		for pl in platforms:
+			if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+				if e.vy > 0:
+					e.y = pl.y - e.h
+					e.vy = 0.0
+		if e.mushroom_anim <= 0 and e.eat_pending_heal:
+			var heal: int = int(e.max_hp * MUSHROOM_HEAL_FRAC + 0.5)
+			e.hp = min(e.hp + heal, e.max_hp)
+			e.eat_pending_heal = false
+			_play_sfx("heal")
+			screen_shake = 10
+		return
+	if e.hp <= 1 and not e.has_mushroom:
+		e.has_mushroom = true
+		e.mushroom_anim = MUSHROOM_EAT_TIME
+		e.eat_pending_heal = true
+		e.curled = false
+		e.curl_timer = 0.0
+		e.bounce_count = 0
+		_play_sfx("curl")
+		return
+	if e.curled:
+		e.curl_duration -= dt
+		if e.curl_duration <= 0:
+			e.curled = false
+			e.curl_timer = 0.0
+			e.bounce_count = 0
+			_play_sfx("curl")
+			return
+		var probe_x: float = (e.x + e.w + 4) if e.direction > 0 else (e.x - 4)
+		var probe_y: float = e.y + e.h + 8
+		var edge_ahead := false
+		for pl in platforms:
+			if probe_x > pl.x and probe_x < pl.x + pl.w and probe_y > pl.y and probe_y < pl.y + pl.h:
+				edge_ahead = true
+				break
+		var wall_ahead: bool = (e.x < 50) or (e.x > LEVEL_W - 100)
+		if (not edge_ahead) or wall_ahead:
+			if e.bounce_count < CURL_BOUNCE_MAX:
+				e.direction *= -1.0
+				e.bounce_count += 1
+				_spawn_needle(e)
+				_play_sfx("curl")
+				screen_shake = 4
+			else:
+				e.curled = false
+				e.curl_timer = 0.0
+				e.bounce_count = 0
+				_play_sfx("curl")
+				return
+		if e.bounce_count == 0:
+			var dx_roll: float = p.x - e.x
+			e.direction = 1.0 if dx_roll > 0 else -1.0
+		e.x += e.direction * 6.0
+		e.vy += GRAVITY
+		if e.vy > MAX_FALL:
+			e.vy = MAX_FALL
+		e.y += e.vy
+		for pl in platforms:
+			if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+				if e.vy > 0:
+					e.y = pl.y - e.h
+					e.vy = 0.0
+		return
+	e.curl_timer += dt
+	if e.curl_timer > 4.0 and e.hp <= 2:
+		e.curled = true
+		e.curl_duration = 1.5
+		e.curl_timer = 0.0
+		e.bounce_count = 0
+		_play_sfx("curl")
+		return
+	var sm: float = 1.0
+	if e.summon_mask & 1:
+		sm = 1.3
+	if e.summon_mask & 2:
+		sm = 1.6
+	e.vx = 1.8 * sm
+	var dx: float = p.x - e.x
+	if abs(dx) > 10:
+		e.direction = 1.0 if dx > 0 else -1.0
+	e.x += e.direction * e.vx
+	e.vy += GRAVITY
+	if e.vy > MAX_FALL:
+		e.vy = MAX_FALL
+	e.y += e.vy
+	for pl in platforms:
+		if _aabb(e.x, e.y, e.w, e.h, pl.x, pl.y, pl.w, pl.h):
+			if e.vy > 0:
+				e.y = pl.y - e.h
+				e.vy = 0.0
+	if e.timer > 1.8 and abs(dx) < 280:
+		e.vy = -11.0
+		e.timer = 0.0
+	e.needle_timer += dt
+	if e.needle_timer > 2.5 and abs(dx) < 500 and abs(dx) > 80:
+		_spawn_needle(e)
+		e.needle_timer = 0.0
+
+# ============ СТОЛКНОВЕНИЯ ============
+func _check_enemy_collision(e: Dictionary):
+	if not e.alive:
+		return
+	if not _aabb(p.x, p.y, p.w, p.h, e.x, e.y, e.w, e.h):
+		return
+	if p.shielding and p.invuln <= 0:
+		var facing: int = -1 if p.facing_left else 1
+		var ecx: float = e.x + e.w / 2.0
+		var pcx: float = p.x + p.w / 2.0
+		var e_dir: int = -1 if ecx < pcx else 1
+		if facing == e_dir:
+			p.invuln = 0.35
+			p.vx = -facing * 8.0
+			_play_sfx("block")
+			screen_shake = 3
+			p.shield_hp -= SHIELD_BLOCK_CONTACT
+			p.shield_regen_timer = SHIELD_REGEN_DELAY
+			if p.shield_hp <= 0:
+				p.shield_hp = 0.0
+				p.shielding = false
+				_play_sfx("break")
+				screen_shake = 6
+			return
+	var can_stomp: bool = e.type != "hedgehog"
+	var stomp: bool = can_stomp and p.vy > 0 and (p.y + p.h) < (e.y + e.h * 0.5)
+	if stomp:
+		e.hp -= 1
+		e.hurt_flash = 0.15
+		_handle_boss_summon(e)
+		if e.hp <= 0:
+			e.alive = false
+			screen_shake = 20 if e.type == "wolf" else 5
+			_play_sfx("die")
+		else:
+			_play_sfx("hit")
+		p.vy = -12.0
+		p.invuln = 0.3
+	elif p.invuln <= 0:
+		p.health -= 1
+		p.invuln = 1.5
+		p.vy = -8.0
+		p.vx = -6.0 if p.x < e.x else 6.0
+		screen_shake = 12
+		_play_sfx("hurt")
+		if p.health <= 0:
+			game_state = "LOSE"
+			_play_sfx("lose")
+			music_player.stop()
+			current_music_key = ""
+
+func _handle_boss_summon(e: Dictionary):
+	if e.hp <= 0:
+		return
+	if e.type == "wolf":
+		if e.hp <= 3 and not (e.summon_mask & 1):
+			e.summon_mask |= 1
+			_queue_backup(e, "fox")
+			_play_sfx("howl")
+			screen_shake = 14
+		if e.hp <= 1 and not (e.summon_mask & 2):
+			e.summon_mask |= 2
+			_queue_backup(e, "fox")
+			_play_sfx("howl")
+			screen_shake = 18
+	elif e.type == "hedgehog":
+		if e.hp <= 2 and not (e.summon_mask & 1):
+			e.summon_mask |= 1
+			_queue_backup(e, "baby_hedge")
+			_play_sfx("howl")
+			screen_shake = 10
+		if e.hp <= 1 and not (e.summon_mask & 2):
+			e.summon_mask |= 2
+			_queue_backup(e, "baby_hedge")
+			_play_sfx("howl")
+			screen_shake = 14
+
+func _queue_backup(boss: Dictionary, type: String):
+	if spawn_queue.size() >= 8:
+		return
+	var fx: float = boss.x + float(randi() % 160 - 80)
+	fx = clamp(fx, 100.0, LEVEL_W - 100.0)
+	var fy: float = 595.0 if type == "baby_hedge" else 580.0
+	spawn_queue.append({"x": fx, "y": fy, "type": type})
+
+# ============ РИСОВАНИЕ ============
+func _draw():
+	match game_state:
+		"TITLE":
+			_draw_title()
+		"ENDING":
+			_draw_ending()
+		_:
+			_draw_game()
+
+func _draw_text_centered(text: String, y: float, size: int, color: Color):
+	var ts: Vector2 = font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, size)
+	draw_string(font, Vector2((SCREEN_W - ts.x) / 2.0, y), text, HORIZONTAL_ALIGNMENT_LEFT, -1, size, color)
+
+func _draw_title():
+	for i in 12:
+		draw_rect(Rect2(0, i * 60, SCREEN_W, 60), Color((120 - i * 3) / 255.0, (190 - i * 3) / 255.0, (230 - i * 2) / 255.0))
+	for i in 10:
+		_draw_tree(i * 140.0 + 60.0, 640.0, 1.0, Color(55 / 255.0, 115 / 255.0, 65 / 255.0))
+	for i in 8:
+		_draw_tree(i * 180.0 + 100.0, 680.0, 1.3, Color(45 / 255.0, 95 / 255.0, 55 / 255.0))
+	draw_rect(Rect2(0, 620, SCREEN_W, 100), Color(90 / 255.0, 140 / 255.0, 60 / 255.0))
+	draw_rect(Rect2(1050, 80, 90, 90), Color(1.0, 0.94, 0.7))
+	_draw_hood_girl(SCREEN_W / 2.0 - 20, 480, 1.0, false)
+	_draw_text_centered("КРАСНАЯ", 60, 48, Color(0.86, 0.12, 0.12))
+	_draw_text_centered("ШАПОЧКА", 140, 48, Color(0.86, 0.12, 0.12))
+	_draw_text_centered("ПРИКЛЮЧЕНИЕ", 230, 20, Color(1.0, 0.94, 0.4))
+	var pulse: bool = int(time_acc * 2.0) % 2 == 0
+	var c: Color = Color(1, 1, 1) if pulse else Color(0.7, 0.7, 0.7)
+	_draw_text_centered("НАЖМИ ЭКРАН", 330, 24, c)
+	if _save_data.ending_seen:
+		_draw_text_centered("★ ТЫ ПОБЕДИЛ! ★", 400, 22, Color(1.0, 0.9, 0.3))
+	elif _save_data.coins_record > 0:
+		_draw_text_centered("РЕКОРД: %d МОНЕТ" % _save_data.coins_record, 400, 18, Color(1.0, 0.9, 0.5))
+	_draw_text_centered("РАЗРАБОТЧИК ГОЛОВИН АЛЕКСАНДР НИКОЛАЕВИЧ", 690, 14, Color(0.94, 0.94, 0.86))
+
+func _draw_ending():
+	for i in 12:
+		draw_rect(Rect2(0, i * 60, SCREEN_W, 60), Color((220 - i * 8) / 255.0, (120 - i * 5) / 255.0, (180 - i * 4) / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 - 70, 180, 140, 140), Color(1.0, 0.86, 0.47))
+	draw_rect(Rect2(SCREEN_W / 2 - 50, 200, 100, 100), Color(1.0, 0.98, 0.78))
+	draw_rect(Rect2(SCREEN_W / 2 - 90, 470, 180, 150), Color(60 / 255.0, 30 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 - 110, 450, 220, 30), Color(60 / 255.0, 30 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 - 90, 430, 180, 25), Color(60 / 255.0, 30 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 - 70, 410, 140, 25), Color(60 / 255.0, 30 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 - 20, 530, 40, 90), Color(150 / 255.0, 80 / 255.0, 40 / 255.0))
+	draw_rect(Rect2(SCREEN_W / 2 + 30, 500, 30, 30), Color(1.0, 0.9, 0.6))
+	draw_rect(Rect2(0, 620, SCREEN_W, 100), Color(90 / 255.0, 140 / 255.0, 60 / 255.0))
+	_draw_hood_girl(SCREEN_W / 2.0 - 130, 570, 1.0, false)
+	_draw_grandma(SCREEN_W / 2.0 - 180, 570)
+	for i in 3:
+		var hy: float = 545.0 - fmod(time_acc * 50.0 + i * 40.0, 60.0)
+		draw_rect(Rect2(SCREEN_W / 2 - 160 + i * 15, hy, 12, 12), Color(1.0, 0.24, 0.39))
+	_draw_text_centered("THE END", 20, 42, Color(1.0, 0.94, 0.4))
+	var box_w := 700.0
+	var box_h := 290.0
+	var box_x: float = (SCREEN_W - box_w) / 2.0
+	var box_y := 110.0
+	draw_rect(Rect2(box_x, box_y, box_w, box_h), Color(20 / 255.0, 15 / 255.0, 30 / 255.0))
+	draw_rect(Rect2(box_x, box_y, box_w, 3), Color(220 / 255.0, 160 / 255.0, 80 / 255.0))
+	draw_rect(Rect2(box_x, box_y + box_h - 3, box_w, 3), Color(220 / 255.0, 160 / 255.0, 80 / 255.0))
+	draw_rect(Rect2(box_x, box_y, 3, box_h), Color(220 / 255.0, 160 / 255.0, 80 / 255.0))
+	draw_rect(Rect2(box_x + box_w - 3, box_y, 3, box_h), Color(220 / 255.0, 160 / 255.0, 80 / 255.0))
+	credits_y -= 1.2
+	if credits_y < -(CREDITS.size() * 46 + 20):
+		credits_y = box_h
+	for i in CREDITS.size():
+		var line: String = CREDITS[i]
+		if line == "":
+			continue
+		var ly: float = box_y + credits_y + i * 46.0
+		if ly < box_y + 10:
+			continue
+		if ly > box_y + box_h - 30:
+			continue
+		var ts: Vector2 = font.get_string_size(line, HORIZONTAL_ALIGNMENT_LEFT, -1, 18)
+		draw_string(font, Vector2(box_x + (box_w - ts.x) / 2.0, ly), line, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color(1.0, 1.0, 0.78))
+	if int(time_acc * 2.0) % 2 == 0:
+		_draw_text_centered("НАЖМИ ЭКРАН", 660, 20, Color(1.0, 1.0, 0.4))
+
+func _draw_game():
+	_draw_forest_bg()
+	var sx := 0.0
+	var sy := 0.0
+	if screen_shake > 0:
+		sx = randf_range(-10.0, 10.0) * (screen_shake / 20.0)
+		sy = randf_range(-10.0, 10.0) * (screen_shake / 20.0)
+	cam_x += sx
+	for pl in platforms:
+		draw_rect(Rect2(pl.x - cam_x, pl.y, pl.w, 10), Color(80 / 255.0, 180 / 255.0, 60 / 255.0))
+		draw_rect(Rect2(pl.x - cam_x, pl.y + 10, pl.w, pl.h - 10), Color(120 / 255.0, 80 / 255.0, 50 / 255.0))
+		draw_rect(Rect2(pl.x - cam_x, pl.y + 10, pl.w, 3), Color(80 / 255.0, 50 / 255.0, 30 / 255.0))
+	for c in coins:
+		if c.collected:
+			continue
+		var pulse: float = 1.0 + 0.15 * sin(c.anim * 4.0)
+		var w: float = 24.0 * pulse
+		draw_rect(Rect2(c.x - cam_x - w / 2, c.y - w / 2, w, w), Color(1.0, 0.86, 0.2))
+		draw_rect(Rect2(c.x - cam_x - w / 4, c.y - w / 4, w / 2, w / 2), Color(1.0, 0.98, 0.7))
+	for pie in pies:
+		if pie.collected:
+			continue
+		var bob: float = sin(time_acc * 5.0 + pie.x * 0.01) * 3.0
+		var px: float = pie.x - cam_x
+		var py: float = pie.y + bob
+		draw_rect(Rect2(px - 18, py + 6, 36, 10), Color(180 / 255.0, 120 / 255.0, 70 / 255.0))
+		draw_rect(Rect2(px - 16, py - 2, 32, 10), Color(230 / 255.0, 175 / 255.0, 110 / 255.0))
+		draw_rect(Rect2(px - 10, py - 8, 20, 8), Color(240 / 255.0, 185 / 255.0, 120 / 255.0))
+		draw_rect(Rect2(px - 18, py + 3, 36, 4), Color(200 / 255.0, 80 / 255.0, 50 / 255.0))
+	_draw_goal()
+	_draw_hood_proj()
+	_draw_needles()
+	for e in enemies:
+		_draw_enemy(e)
+	_draw_player()
+	cam_x -= sx
+	_draw_boss_bar()
+	for i in 3:
+		var c: Color = Color(220 / 255.0, 30 / 255.0, 30 / 255.0) if i < p.health else Color(60 / 255.0, 60 / 255.0, 60 / 255.0)
+		draw_rect(Rect2(20 + i * 40, 20, 30, 30), c)
+	draw_rect(Rect2(18, 53, 144, 12), Color(30 / 255.0, 30 / 255.0, 30 / 255.0))
+	draw_rect(Rect2(20, 55, 140, 8), Color(60 / 255.0, 60 / 255.0, 60 / 255.0))
+	var fill: float = 140.0 * (p.shield_hp / SHIELD_MAX_HP)
+	var sc: Color = Color(80 / 255.0, 150 / 255.0, 220 / 255.0) if p.shield_hp > 50 else Color(220 / 255.0, 80 / 255.0, 60 / 255.0)
+	draw_rect(Rect2(20, 55, fill, 8), sc)
+	for i in min(p.coins, 30):
+		draw_rect(Rect2(20 + (i % 15) * 22, 75 + (i / 15) * 22, 16, 16), Color(1.0, 0.86, 0.2))
+	if hood.power > 0:
+		var bx: float = SCREEN_W - 20 - hood.max_power * 20
+		for i in hood.max_power:
+			var c2: Color = Color(1.0, 0.7, 0.16) if i < hood.power else Color(0.3, 0.3, 0.3)
+			draw_rect(Rect2(bx + i * 20, 30, 14, 14), c2)
+			if i < hood.power:
+				draw_rect(Rect2(bx + i * 20 + 3, 33, 8, 8), Color(1.0, 0.94, 0.7))
+	_draw_touch_buttons()
+	if game_state == "WIN":
+		draw_rect(Rect2(0, 0, SCREEN_W, SCREEN_H), Color(0, 0, 0, 0.55))
+		_draw_text_centered("ПОБЕДА!", SCREEN_H / 2 - 40, 60, Color(0.4, 1.0, 0.4))
+		_draw_text_centered("НАЖМИ ЭКРАН", SCREEN_H / 2 + 40, 24, Color(1, 1, 0.4))
+	elif game_state == "LOSE":
+		draw_rect(Rect2(0, 0, SCREEN_W, SCREEN_H), Color(0, 0, 0, 0.7))
+		_draw_text_centered("ПОРАЖЕНИЕ", SCREEN_H / 2 - 40, 60, Color(1.0, 0.3, 0.3))
+		_draw_text_centered("НАЖМИ ЭКРАН", SCREEN_H / 2 + 40, 24, Color(1, 1, 0.4))
+
+func _draw_forest_bg():
+	if current_level == 0:
+		for i in 12:
+			draw_rect(Rect2(0, i * 60, SCREEN_W, 60), Color((120 - i * 3) / 255.0, (190 - i * 3) / 255.0, (230 - i * 2) / 255.0))
+		for i in 12:
+			_draw_tree(i * 300.0 + 100.0 - cam_x * 0.2, 640.0, 0.9, Color(70 / 255.0, 130 / 255.0, 80 / 255.0))
+		for i in 10:
+			_draw_tree(i * 380.0 + 250.0 - cam_x * 0.5, 660.0, 1.2, Color(55 / 255.0, 115 / 255.0, 65 / 255.0))
+		for i in 8:
+			_draw_tree(i * 520.0 + 400.0 - cam_x * 0.85, 700.0, 1.6, Color(45 / 255.0, 95 / 255.0, 55 / 255.0))
+		draw_rect(Rect2(900, 80, 90, 90), Color(1.0, 0.94, 0.7))
+	else:
+		for i in 12:
+			draw_rect(Rect2(0, i * 60, SCREEN_W, 60), Color((230 - i * 12) / 255.0, (140 - i * 9) / 255.0, (80 + i * 4) / 255.0))
+		for i in 12:
+			_draw_tree(i * 300.0 + 100.0 - cam_x * 0.2, 640.0, 0.9, Color(70 / 255.0, 40 / 255.0, 60 / 255.0))
+		for i in 10:
+			_draw_tree(i * 380.0 + 250.0 - cam_x * 0.5, 660.0, 1.2, Color(50 / 255.0, 30 / 255.0, 45 / 255.0))
+		for i in 8:
+			_draw_tree(i * 520.0 + 400.0 - cam_x * 0.85, 700.0, 1.6, Color(35 / 255.0, 20 / 255.0, 35 / 255.0))
+		draw_rect(Rect2(1000, 60, 80, 80), Color(240 / 255.0, 240 / 255.0, 200 / 255.0))
+
+func _draw_tree(x: float, base_y: float, scale: float, col: Color):
+	draw_rect(Rect2(x - 4 * scale, base_y - 120 * scale, 8 * scale, 120 * scale), Color(70 / 255.0, 45 / 255.0, 25 / 255.0))
+	for i in 3:
+		var cx: float = x + (i - 1) * 28 * scale
+		var cy: float = base_y - 120 * scale - 10 * scale
+		var rad: float = 38 * scale
+		draw_rect(Rect2(cx - rad, cy - rad, rad * 2, rad * 2), col)
+
+func _draw_hood_girl(x: float, y: float, sc: float, facing_left: bool):
+	draw_rect(Rect2(x, y + 22, 40, 38), Color(200 / 255.0, 25 / 255.0, 25 / 255.0))
+	draw_rect(Rect2(x + 12, y + 32, 16, 20), Color(240 / 255.0, 240 / 255.0, 230 / 255.0))
+	draw_rect(Rect2(x + 8, y, 24, 24), Color(245 / 255.0, 210 / 255.0, 180 / 255.0))
+	draw_rect(Rect2(x + 6, y + 6, 28, 6), Color(90 / 255.0, 50 / 255.0, 25 / 255.0))
+	draw_rect(Rect2(x + 4, y - 2, 32, 10), Color(220 / 255.0, 20 / 255.0, 20 / 255.0))
+	draw_rect(Rect2(x + 2, y - 2, 8, 14), Color(200 / 255.0, 15 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(x + 30, y - 2, 8, 14), Color(200 / 255.0, 15 / 255.0, 15 / 255.0))
+	var ex: float = x + (12 if facing_left else 22)
+	draw_rect(Rect2(ex, y + 12, 4, 4), Color(30 / 255.0, 30 / 255.0, 30 / 255.0))
+	draw_rect(Rect2(x + 6, y + 58, 10, 6), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+	draw_rect(Rect2(x + 24, y + 58, 10, 6), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+
+func _draw_grandma(x: float, y: float):
+	draw_rect(Rect2(x + 5, y + 40, 30, 50), Color(220 / 255.0, 200 / 255.0, 170 / 255.0))
+	draw_rect(Rect2(x + 10, y + 15, 20, 25), Color(245 / 255.0, 220 / 255.0, 190 / 255.0))
+	draw_rect(Rect2(x + 8, y + 12, 24, 8), Color(220 / 255.0, 220 / 255.0, 220 / 255.0))
+	draw_rect(Rect2(x + 12, y + 28, 6, 4), Color(0, 0, 0))
+	draw_rect(Rect2(x + 22, y + 28, 6, 4), Color(0, 0, 0))
+
+func _draw_goal():
+	var hx: float = goal.x - cam_x - 90
+	var hy := 460.0
+	draw_rect(Rect2(hx, hy + 40, 200, 160), Color(200 / 255.0, 150 / 255.0, 100 / 255.0))
+	for i in 8:
+		draw_rect(Rect2(hx - 10 + i * 10, hy + 40 - i * 8, 220 - i * 20, 8), Color(150 / 255.0, 50 / 255.0, 30 / 255.0))
+	draw_rect(Rect2(hx + 140, hy - 20, 25, 60), Color(120 / 255.0, 60 / 255.0, 40 / 255.0))
+	if current_level == 0:
+		draw_rect(Rect2(hx + 70, hy + 110, 60, 90), Color(90 / 255.0, 50 / 255.0, 30 / 255.0))
+		draw_rect(Rect2(hx + 20, hy + 90, 30, 30), Color(150 / 255.0, 200 / 255.0, 240 / 255.0))
+		if game_state == "PLAY":
+			_draw_grandma(goal.x - cam_x, goal.y)
+	else:
+		draw_rect(Rect2(goal.x - cam_x - 5, goal.y, 60, 110), Color(100 / 255.0, 60 / 255.0, 30 / 255.0))
+		draw_rect(Rect2(goal.x - cam_x + 40, goal.y + 55, 8, 8), Color(220 / 255.0, 200 / 255.0, 100 / 255.0))
+		draw_rect(Rect2(hx + 20, hy + 90, 40, 40), Color(1.0, 0.9, 0.6))
+		var flick: Color = Color(1.0, 0.85, 0.4) if int(time_acc * 10) % 2 == 0 else Color(0.9, 0.75, 0.35)
+		draw_rect(Rect2(goal.x - cam_x + 20, goal.y - 20, 10, 14), flick)
+
+func _draw_player():
+	if p.invuln > 0 and int(p.invuln * 15) % 2 == 0:
+		return
+	var x: float = p.x - cam_x
+	var y: float = p.y
+	if p.crouching:
+		draw_rect(Rect2(x, y + 12, 40, 18), Color(200 / 255.0, 25 / 255.0, 25 / 255.0))
+		draw_rect(Rect2(x + 12, y + 16, 16, 10), Color(240 / 255.0, 240 / 255.0, 230 / 255.0))
+		draw_rect(Rect2(x + 8, y, 24, 16), Color(245 / 255.0, 210 / 255.0, 180 / 255.0))
+		draw_rect(Rect2(x + 4, y - 2, 32, 8), Color(220 / 255.0, 20 / 255.0, 20 / 255.0))
+		draw_rect(Rect2(x + 6, y + 26, 10, 4), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+		draw_rect(Rect2(x + 24, y + 26, 10, 4), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+		return
+	if p.facing_left:
+		draw_rect(Rect2(x + 32, y + 20, 10, 32), Color(150 / 255.0, 20 / 255.0, 20 / 255.0))
+	else:
+		draw_rect(Rect2(x - 2, y + 20, 10, 32), Color(150 / 255.0, 20 / 255.0, 20 / 255.0))
+	draw_rect(Rect2(x, y + 22, 40, 38), Color(200 / 255.0, 25 / 255.0, 25 / 255.0))
+	draw_rect(Rect2(x + 12, y + 32, 16, 20), Color(240 / 255.0, 240 / 255.0, 230 / 255.0))
+	draw_rect(Rect2(x + 8, y, 24, 24), Color(245 / 255.0, 210 / 255.0, 180 / 255.0))
+	draw_rect(Rect2(x + 6, y + 6, 28, 6), Color(90 / 255.0, 50 / 255.0, 25 / 255.0))
+	draw_rect(Rect2(x + 4, y - 2, 32, 10), Color(220 / 255.0, 20 / 255.0, 20 / 255.0))
+	draw_rect(Rect2(x + 2, y - 2, 8, 14), Color(200 / 255.0, 15 / 255.0, 15 / 255.0))
+	draw_rect(Rect2(x + 30, y - 2, 8, 14), Color(200 / 255.0, 15 / 255.0, 15 / 255.0))
+	var ex: float = x + (12 if p.facing_left else 22)
+	draw_rect(Rect2(ex, y + 12, 4, 4), Color(30 / 255.0, 30 / 255.0, 30 / 255.0))
+	draw_rect(Rect2(x + 6, y + 58, 10, 6), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+	draw_rect(Rect2(x + 24, y + 58, 10, 6), Color(60 / 255.0, 30 / 255.0, 20 / 255.0))
+	if p.attack_timer > 0:
+		var prog: float = 1.0 - (p.attack_timer / ATK_DURATION)
+		var swing: float = sin(prog * PI)
+		var bx: float = (x - 8 - 50 * swing) if p.facing_left else (x + 48 + 50 * swing)
+		var by: float = y + 10
+		var dir: int = -1 if p.facing_left else 1
+		draw_rect(Rect2(x + (0 if p.facing_left else 38), by, 4, 40), Color(80 / 255.0, 50 / 255.0, 30 / 255.0))
+		for i in 3:
+			draw_rect(Rect2(bx + dir * i * 14 - 12, by - 6, 24, 12), Color(220 / 255.0, 60 / 255.0, 60 / 255.0))
+		draw_rect(Rect2(bx + dir * 14 - 3, by - 6, 6, 6), Color(1, 1, 1))
+	if p.shielding:
+		var dir: int = -1 if p.facing_left else 1
+		var bx: float = (x - 30) if p.facing_left else (x + 45)
+		var by: float = y + 8
+		draw_rect(Rect2(x + (0 if p.facing_left else 36), y + 20, 4, 40), Color(80 / 255.0, 50 / 255.0, 30 / 255.0))
+		for i in 4:
+			var sx: float = bx + dir * i * 12 - (0 if dir > 0 else 40)
+			draw_rect(Rect2(sx, by, 40, 14), Color(190 / 255.0, 45 / 255.0, 45 / 255.0))
+			draw_rect(Rect2(sx + 4, by + 2, 32, 4), Color(230 / 255.0, 90 / 255.0, 90 / 255.0))
+		draw_rect(Rect2(bx + dir * 48 - (0 if dir > 0 else 8), by + 4, 8, 8), Color(1, 1, 1))
+
+func _draw_enemy(e: Dictionary):
+	if not e.alive:
+		return
+	var x: float = e.x - cam_x
+	var y: float = e.y
+	var dir: int = int(e.direction)
+	var flash: bool = e.hurt_flash > 0 and int(e.hurt_flash * 30) % 2 == 0
+	match e.type:
+		"fox":
+			var c1: Color = Color(1, 1, 1) if flash else Color(220 / 255.0, 120 / 255.0, 40 / 255.0)
+			draw_rect(Rect2(x, y + 10, 40, 25), c1)
+			if dir > 0:
+				draw_rect(Rect2(x + 30, y, 20, 20), Color(240 / 255.0, 140 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x + 42, y - 6, 8, 10), Color(200 / 255.0, 90 / 255.0, 30 / 255.0))
+				draw_rect(Rect2(x + 42, y + 6, 4, 4), Color(0, 0, 0))
+				draw_rect(Rect2(x - 10, y + 20, 12, 8), Color(230 / 255.0, 130 / 255.0, 50 / 255.0))
+			else:
+				draw_rect(Rect2(x - 10, y, 20, 20), Color(240 / 255.0, 140 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x - 2, y - 6, 8, 10), Color(200 / 255.0, 90 / 255.0, 30 / 255.0))
+				draw_rect(Rect2(x + 4, y + 6, 4, 4), Color(0, 0, 0))
+				draw_rect(Rect2(x + 38, y + 20, 12, 8), Color(230 / 255.0, 130 / 255.0, 50 / 255.0))
+		"beaver":
+			draw_rect(Rect2(x, y + 10, 45, 30), Color(120 / 255.0, 70 / 255.0, 40 / 255.0))
+			if dir > 0:
+				draw_rect(Rect2(x + 35, y, 20, 20), Color(140 / 255.0, 80 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x + 45, y + 12, 6, 6), Color(1, 1, 1))
+				draw_rect(Rect2(x - 8, y + 25, 10, 15), Color(90 / 255.0, 50 / 255.0, 30 / 255.0))
+			else:
+				draw_rect(Rect2(x - 10, y, 20, 20), Color(140 / 255.0, 80 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x - 6, y + 12, 6, 6), Color(1, 1, 1))
+				draw_rect(Rect2(x + 43, y + 25, 10, 15), Color(90 / 255.0, 50 / 255.0, 30 / 255.0))
+			if e.hp < e.max_hp:
+				draw_rect(Rect2(x, y - 12, 55, 5), Color(40 / 255.0, 40 / 255.0, 40 / 255.0))
+				draw_rect(Rect2(x, y - 12, 55.0 * e.hp / e.max_hp, 5), Color(220 / 255.0, 40 / 255.0, 40 / 255.0))
+		"crow":
+			draw_rect(Rect2(x, y + 5, 40, 25), Color(30 / 255.0, 30 / 255.0, 40 / 255.0))
+			if dir > 0:
+				draw_rect(Rect2(x + 30, y, 20, 20), Color(40 / 255.0, 40 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x + 48, y + 10, 10, 4), Color(220 / 255.0, 160 / 255.0, 40 / 255.0))
+			else:
+				draw_rect(Rect2(x - 10, y, 20, 20), Color(40 / 255.0, 40 / 255.0, 50 / 255.0))
+				draw_rect(Rect2(x - 8, y + 10, 10, 4), Color(220 / 255.0, 160 / 255.0, 40 / 255.0))
+			var wy: float = y - 5 + sin(e.timer * 6.0) * 6.0
+			draw_rect(Rect2(x + 5, wy, 30, 14), Color(20 / 255.0, 20 / 255.0, 30 / 255.0))
+		"wolf":
+			var c1: Color = Color(1, 1, 1) if flash else Color(100 / 255.0, 100 / 255.0, 110 / 255.0)
+			draw_rect(Rect2(x, y + 20, 80, 72), c1)
+			if dir > 0:
+				draw_rect(Rect2(x + 60, y, 50, 50), Color(120 / 255.0, 120 / 255.0, 130 / 255.0))
+				draw_rect(Rect2(x + 75, y - 15, 15, 20), Color(90 / 255.0, 90 / 255.0, 100 / 255.0))
+				draw_rect(Rect2(x + 95, y - 15, 15, 20), Color(90 / 255.0, 90 / 255.0, 100 / 255.0))
+				draw_rect(Rect2(x + 75, y + 15, 8, 6), Color(230 / 255.0, 40 / 255.0, 40 / 255.0))
+				draw_rect(Rect2(x + 95, y + 15, 8, 6), Color(230 / 255.0, 40 / 255.0, 40 / 255.0))
+				draw_rect(Rect2(x + 90, y + 35, 20, 4), Color(1, 1, 1))
+				draw_rect(Rect2(x - 12, y + 30, 14, 20), Color(80 / 255.0, 80 / 255.0, 90 / 255.0))
+			else:
+				draw_rect(Rect2(x - 30, y, 50, 50), Color(120 / 255.0, 120 / 255.0, 130 / 255.0))
+				draw_rect(Rect2(x - 35, y - 15, 15, 20), Color(90 / 255.0, 90 / 255.0, 100 / 255.0))
+				draw_rect(Rect2(x - 15, y - 15, 15, 20), Color(90 / 255.0, 90 / 255.0, 100 / 255.0))
+				draw_rect(Rect2(x - 20, y + 15, 8, 6), Color(230 / 255.0, 40 / 255.0, 40 / 255.0))
+				draw_rect(Rect2(x, y + 15, 8, 6), Color(230 / 255.0, 40 / 255.0, 40 / 255.0))
+				draw_rect(Rect2(x - 15, y + 35, 20, 4), Color(1, 1, 1))
+				draw_rect(Rect2(x + 78, y + 30, 14, 20), Color(80 / 255.0, 80 / 255.0, 90 / 255.0))
+			draw_rect(Rect2(x, y - 30, 90, 10), Color(40 / 255.0, 40 / 255.0, 40 / 255.0))
+			draw_rect(Rect2(x, y - 30, 90.0 * e.hp / e.max_hp, 10), Color(220 / 255.0, 40 / 255.0, 40 / 255.0))
+		"hedgehog":
+			_draw_hedgehog(e, x, y, dir, flash)
+		"baby_hedge":
+			draw_rect(Rect2(x, y + 8, 30, 17), Color(150 / 255.0, 120 / 255.0, 90 / 255.0))
+			draw_rect(Rect2(x + 5, y + 3, 20, 8), Color(150 / 255.0, 120 / 255.0, 90 / 255.0))
+			if dir > 0:
+				draw_rect(Rect2(x + 20, y + 12, 5, 5), Color(0, 0, 0))
+			else:
+				draw_rect(Rect2(x + 5, y + 12, 5, 5), Color(0, 0, 0))
+			for i in 4:
+				draw_rect(Rect2(x + 3 + i * 7, y - 2, 4, 6), Color(80 / 255.0, 60 / 255.0, 45 / 255.0))
+
+func _draw_hedgehog(e: Dictionary, x: float, y: float, dir: int, flash: bool):
+	if e.mushroom_anim > 0:
+		var bob: float = sin(time_acc * 10.0) * 2.0
+		draw_rect(Rect2(x + 25, y - 30 + bob, 20, 14), Color(240 / 255.0, 240 / 255.0, 240 / 255.0))
+		draw_rect(Rect2(x + 18, y - 44 + bob, 34, 16), Color(200 / 255.0, 40 / 255.0, 40 / 255.0))
+		draw_rect(Rect2(x + 24, y - 46 + bob, 6, 5), Color(1, 1, 1))
+		draw_rect(Rect2(x + 38, y - 44 + bob, 5, 5), Color(1, 1, 1))
+		draw_rect(Rect2(x + 30, y + 44, 16, 6), Color(40 / 255.0, 25 / 255.0, 20 / 255.0))
+		return
+	if e.curled:
+		var angle: float = e.timer * 12.0
+		draw_rect(Rect2(x + 8, y + 8, 54, 44), Color(130 / 255.0, 100 / 255.0, 80 / 255.0))
+		draw_rect(Rect2(x + 14, y + 4, 42, 52), Color(130 / 255.0, 100 / 255.0, 80 / 255.0))
+		draw_rect(Rect2(x + 12, y + 12, 46, 36), Color(145 / 255.0, 115 / 255.0, 90 / 255.0))
+		var cx: float = x + 35
+		var cy: float = y + 30
+		for i in 6:
+			var a: float = angle + i * (TAU / 6.0)
+			var sx: float = cx + cos(a) * 32.0 - 6.0
+			var sy: float = cy + sin(a) * 32.0 - 6.0
+			draw_rect(Rect2(sx, sy, 12, 12), Color(60 / 255.0, 45 / 255.0, 35 / 255.0))
+		var mx: float = (x - 15) if dir > 0 else (x + 75)
+		draw_rect(Rect2(mx, y + 25, 10, 4), Color(220 / 255.0, 180 / 255.0, 120 / 255.0))
+		if e.hp < e.max_hp:
+			draw_rect(Rect2(x, y - 35, 70, 8), Color(40 / 255.0, 40 / 255.0, 40 / 255.0))
+			draw_rect(Rect2(x, y - 35, 70.0 * e.hp / e.max_hp, 8), Color(100 / 255.0, 200 / 255.0, 100 / 255.0))
+		return
+	var c1: Color = Color(1, 1, 1) if flash else Color(130 / 255.0, 100 / 255.0, 80 / 255.0)
+	draw_rect(Rect2(x, y + 20, 70, 40), c1)
+	draw_rect(Rect2(x + 5, y + 10, 60, 15), c1)
+	draw_rect(Rect2(x + 15, y + 5, 40, 10), c1)
+	for i in 6:
+		var sx: float = x + 5 + i * 10
+		draw_rect(Rect2(sx, y - 8, 6, 15), Color(60 / 255.0, 45 / 255.0, 35 / 255.0))
+	if dir > 0:
+		draw_rect(Rect2(x + 45, y + 25, 8, 8), Color(0, 0, 0))
+		draw_rect
